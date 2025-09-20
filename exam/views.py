@@ -220,18 +220,19 @@ class ExamCreateView(LoginRequiredMixin, UserPassesTestMixin, CreateView):
     form_class = ExamForm
     template_name = 'exam/create_exam.html'
 
+    def test_func(self):
+        return self.request.user.is_teacher
+
     def get_context_data(self, **kwargs):
         context = super().get_context_data(**kwargs)
         # Add student count information for better user experience
         total_students = User.objects.filter(user_type='student').count()
         context['total_students'] = total_students
-        
         if total_students == 0:
             messages.warning(
                 self.request, 
                 'No students are registered in the system. You may need to register students before creating an exam.'
             )
-        
         return context
 
     def form_valid(self, form):
@@ -560,11 +561,16 @@ class StudentExamView(LoginRequiredMixin, UserPassesTestMixin, DetailView):
         context = super().get_context_data(**kwargs)
         exam = self.get_object()
         student = self.request.user
+
+        exam_status = exam.get_status_for_student(student)
+        context['exam_status'] = exam_status
         
         # Get attempt information
         context['attempts_made'] = exam.get_student_attempts(student)
         context['remaining_attempts'] = exam.get_remaining_attempts(student)
         context['max_attempts'] = exam.max_attempts
+
+
         
         # Check for ongoing submission
         ongoing_submission = exam.submissions.filter(
@@ -599,24 +605,37 @@ class StartExamView(LoginRequiredMixin, UserPassesTestMixin, View):
     def post(self, request, pk):
         exam = get_object_or_404(Exam, pk=pk)
         student = request.user
-        
+
+        # Check if exam is available for this student and if student has remaining attempts
+        status = exam.get_status_for_student(student)
+        can_attempt = exam.can_student_attempt(student)
+        if status != 'available' or not can_attempt:
+            if status == 'upcoming':
+                messages.error(request, 'This exam is not yet available. Please check the start date and time.')
+            elif status == 'expired':
+                messages.error(request, 'This exam has expired and can no longer be taken.')
+            elif status == 'unavailable' or not can_attempt:
+                messages.error(request, 'You are not allowed to take this exam or you have no remaining attempts.')
+            else:
+                messages.error(request, 'This exam is currently not available.')
+            return redirect('exam:student_exam', pk=pk)
+
         # Create new submission
         try:
             with transaction.atomic():
-                # Generate randomized question order
                 questions = list(exam.questions.values_list('id', flat=True))
                 random.shuffle(questions)
-                
+
                 submission = ExamSubmission.objects.create(
                     exam=exam,
                     student=student,
                     total_marks=exam.total_marks,
                     question_order=questions
                 )
-                
+
                 messages.success(request, f'Exam started! You have {exam.duration_minutes} minutes to complete.')
                 return redirect('exam:take_exam', submission_id=submission.id)
-                
+
         except Exception as e:
             messages.error(request, 'Failed to start exam. Please try again.')
             return redirect('exam:student_exam', pk=pk)
@@ -831,3 +850,4 @@ class ExamResultView(LoginRequiredMixin, UserPassesTestMixin, DetailView):
     def handle_no_permission(self):
         messages.error(self.request, 'Access denied.')
         return redirect('exam:dashboard')
+
